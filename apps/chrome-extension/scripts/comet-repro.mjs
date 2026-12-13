@@ -1,3 +1,4 @@
+// biome-ignore-all lint: manual test harness, not shipped
 // Comet/Chromium harness for the TAM Cap extension (manual, not part of CI).
 // usage: node scripts/comet-repro.mjs <browser.exe> <extension dir> [simple|chris] [waitMs]
 // env: NOFLAGS=1 keeps the real screen picker (no auto-select flags); MODE=camera|fullscreen;
