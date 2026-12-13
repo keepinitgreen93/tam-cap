@@ -28,6 +28,10 @@ import {
 import { toCameraDevices, toMicrophoneDevices } from "../shared/devices";
 import { isOffscreenRequest } from "../shared/messages";
 import {
+	isForRecorderHost,
+	isRecorderHostLocation,
+} from "../shared/recorder-host";
+import {
 	loadAuth,
 	loadFailedRecordings,
 	loadLiveRecordingManifests,
@@ -66,6 +70,14 @@ import {
 	waitForIceGatheringComplete,
 } from "../shared/webrtc";
 import { captureDisplayStream } from "./display-capture";
+
+// Screen and window recordings run in a small extension window instead of the
+// offscreen document (see shared/recorder-host.ts). Both documents load this
+// module; the service worker marks which one a request is for.
+const IS_RECORDER_HOST = isRecorderHostLocation(
+	globalThis.location?.search ?? "",
+);
+let recorderHostSawStart = false;
 
 const RECORDING_TIMESLICE_MS = 1000;
 const RECORDING_TIMESLICE_GUARD_MS = RECORDING_TIMESLICE_MS * 3;
@@ -846,6 +858,7 @@ const startRecording = async (request: StartRecordingRequest) => {
 	}
 	startInProgress = true;
 	startCancelRequested = false;
+	recorderHostSawStart = true;
 
 	// Everything acquired by THIS attempt. The failure path releases exactly
 	// these; module state like activeRecording is only touched when this
@@ -1811,6 +1824,9 @@ const handleRequest = async (
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 	if (!isOffscreenRequest(message)) return false;
+	// The offscreen document and the recorder window share this script; each
+	// answers only the requests addressed to its own role.
+	if (isForRecorderHost(message) !== IS_RECORDER_HOST) return false;
 
 	handleRequest(message)
 		.then(sendResponse)
@@ -1839,8 +1855,13 @@ void sweepOrphanedRecordingSpools();
 // demand and serves its own status mirror while it is gone. Error statuses
 // keep the document open so the upload page's retry context stays live.
 const IDLE_CLOSE_CHECK_INTERVAL_MS = 60 * 1000;
+// The recorder window is visible, so it leaves as soon as its recording is
+// done. It never closes before it has handled a start request, so a slow
+// service worker cannot lose the window it just opened.
+const RECORDER_HOST_CLOSE_CHECK_INTERVAL_MS = 3 * 1000;
 
 const canCloseIdleDocument = () =>
+	(!IS_RECORDER_HOST || recorderHostSawStart) &&
 	!activeRecording &&
 	!startInProgress &&
 	!retryInProgress &&
@@ -1849,8 +1870,34 @@ const canCloseIdleDocument = () =>
 	activeRecordingSounds.size === 0 &&
 	(status.phase === "idle" || status.phase === "completed");
 
-window.setInterval(() => {
-	if (canCloseIdleDocument()) {
-		window.close();
-	}
-}, IDLE_CLOSE_CHECK_INTERVAL_MS);
+window.setInterval(
+	() => {
+		if (canCloseIdleDocument()) {
+			window.close();
+		}
+	},
+	IS_RECORDER_HOST
+		? RECORDER_HOST_CLOSE_CHECK_INTERVAL_MS
+		: IDLE_CLOSE_CHECK_INTERVAL_MS,
+);
+
+const renderRecorderHostWindow = () => {
+	document.title = "TAM Cap recorder";
+	const style = document.createElement("style");
+	style.textContent =
+		"body{margin:0;padding:24px;font:15px/1.5 system-ui,sans-serif;color:#1f2933;background:#fff}h1{margin:0 0 8px;font-size:18px}p{margin:0 0 8px}";
+	document.head.append(style);
+	const heading = document.createElement("h1");
+	heading.textContent = "Choose what to record";
+	const choose = document.createElement("p");
+	choose.textContent =
+		"Pick a screen or window in your browser's sharing dialog. Recording starts right after you share.";
+	const keep = document.createElement("p");
+	keep.textContent =
+		"This window minimizes itself while you record. Leave it open until you press Stop in the TAM Cap bar.";
+	document.body.append(heading, choose, keep);
+};
+
+if (IS_RECORDER_HOST) {
+	renderRecorderHostWindow();
+}

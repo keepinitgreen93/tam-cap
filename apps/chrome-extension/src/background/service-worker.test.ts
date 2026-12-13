@@ -68,7 +68,10 @@ beforeEach(async () => {
 			onUpdated: { addListener: vi.fn() },
 			onRemoved: { addListener: vi.fn() },
 		},
-		windows: { onFocusChanged: { addListener: vi.fn() } },
+		windows: {
+			onFocusChanged: { addListener: vi.fn() },
+			onRemoved: { addListener: vi.fn() },
+		},
 	});
 	await import("./service-worker");
 });

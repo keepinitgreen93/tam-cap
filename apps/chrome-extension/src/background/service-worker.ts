@@ -11,6 +11,11 @@ import {
 } from "../shared/messages";
 import { rememberRecordingMode } from "../shared/preferences";
 import {
+	isRecorderHostRequestType,
+	RECORDER_HOST_PATH,
+	usesRecorderHost,
+} from "../shared/recorder-host";
+import {
 	clearAuth,
 	clearAuthError,
 	clearCachedBootstrap,
@@ -67,6 +72,8 @@ const OFFSCREEN_URL = "offscreen.html";
 const AUTH_TIMEOUT_MS = 10 * 60 * 1000;
 const OFFSCREEN_MESSAGE_ATTEMPTS = 3;
 const OFFSCREEN_MESSAGE_RETRY_DELAY_MS = 75;
+const RECORDER_HOST_STARTUP_TIMEOUT_MS = 10_000;
+const RECORDER_HOST_POLL_INTERVAL_MS = 100;
 const OVERLAY_MESSAGE_ATTEMPTS = 10;
 const OVERLAY_MESSAGE_RETRY_DELAY_MS = 100;
 
@@ -82,6 +89,7 @@ let uploadProgressTabId: number | null = null;
 let activePreviewTabId: number | null = null;
 let pendingPreviewTabId: number | null = null;
 let offscreenDocumentCreation: Promise<void> | null = null;
+let recorderHostCreation: Promise<void> | null = null;
 let browserWindowFocused = true;
 let externalCaptureAutoPipPending = false;
 let recordingStartInFlight: Promise<OffscreenResponse> | null = null;
@@ -265,12 +273,209 @@ const sendOffscreenRuntimeMessage = (message: OffscreenRequest) =>
 		});
 	});
 
-const sendOffscreen = async (
+const getRecorderHostContexts = () =>
+	new Promise<Array<{ windowId?: number }>>((resolve) => {
+		chrome.runtime.getContexts(
+			{ documentUrls: [chrome.runtime.getURL(RECORDER_HOST_PATH)] },
+			(contexts) => {
+				void chrome.runtime.lastError;
+				resolve(contexts ?? []);
+			},
+		);
+	});
+
+const hasRecorderHost = async () => (await getRecorderHostContexts()).length > 0;
+
+// One query that tells both recorder documents apart, so a status check does
+// not pay for two round trips.
+const getRecorderPresence = () =>
+	new Promise<{ offscreen: boolean; host: boolean }>((resolve) => {
+		const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_URL);
+		const hostUrl = chrome.runtime.getURL(RECORDER_HOST_PATH);
+		chrome.runtime.getContexts(
+			{ documentUrls: [offscreenUrl, hostUrl] },
+			(contexts) => {
+				void chrome.runtime.lastError;
+				const urls = (contexts ?? []).map((context) => context.documentUrl);
+				resolve({
+					offscreen: urls.includes(offscreenUrl),
+					host: urls.includes(hostUrl),
+				});
+			},
+		);
+	});
+
+const createRecorderHostWindow = () =>
+	new Promise<void>((resolve, reject) => {
+		chrome.windows.create(
+			{
+				url: chrome.runtime.getURL(RECORDER_HOST_PATH),
+				type: "popup",
+				width: 460,
+				height: 240,
+				focused: true,
+			},
+			() => {
+				const error = chrome.runtime.lastError;
+				if (error) {
+					reject(
+						new Error(error.message ?? "Failed to open the recorder window"),
+					);
+					return;
+				}
+				resolve();
+			},
+		);
+	});
+
+const waitForRecorderHost = async () => {
+	const deadline = Date.now() + RECORDER_HOST_STARTUP_TIMEOUT_MS;
+	while (Date.now() < deadline) {
+		try {
+			await sendOffscreenRuntimeMessage({
+				target: "offscreen",
+				type: "get-recording-status",
+				recorder: "host",
+			} as unknown as OffscreenRequest);
+			return;
+		} catch (error) {
+			if (!isTransientOffscreenMessageError(error)) throw error;
+		}
+		await wait(RECORDER_HOST_POLL_INTERVAL_MS);
+	}
+	throw new Error("The recorder window did not start");
+};
+
+// Opens the recorder window (once) and waits until its recorder answers.
+const ensureRecorderHost = async () => {
+	if (await hasRecorderHost()) return;
+	recorderHostCreation ??= (async () => {
+		await createRecorderHostWindow();
+		await waitForRecorderHost();
+	})().finally(() => {
+		recorderHostCreation = null;
+	});
+	await recorderHostCreation;
+};
+
+const updateRecorderHostWindows = async (
+	update: chrome.windows.UpdateInfo,
+) => {
+	const contexts = await getRecorderHostContexts();
+	await Promise.all(
+		contexts.map(
+			(context) =>
+				new Promise<void>((resolve) => {
+					if (context.windowId === undefined || context.windowId < 0) {
+						resolve();
+						return;
+					}
+					chrome.windows.update(context.windowId, update, () => {
+						void chrome.runtime.lastError;
+						resolve();
+					});
+				}),
+		),
+	);
+};
+
+// Once the capture source is chosen the window only has to stay alive, so it
+// steps out of the way. A capturing page is not throttled while minimized.
+const minimizeRecorderHost = () =>
+	updateRecorderHostWindows({ state: "minimized" });
+
+const closeRecorderHost = async () => {
+	const contexts = await getRecorderHostContexts();
+	await Promise.all(
+		contexts.map(
+			(context) =>
+				new Promise<void>((resolve) => {
+					if (context.windowId === undefined || context.windowId < 0) {
+						resolve();
+						return;
+					}
+					chrome.windows.remove(context.windowId, () => {
+						void chrome.runtime.lastError;
+						resolve();
+					});
+				}),
+		),
+	);
+};
+
+const isRecorderBusy = (status: RecordingStatus) =>
+	status.phase === "creating" ||
+	status.phase === "recording" ||
+	status.phase === "paused" ||
+	status.phase === "uploading";
+
+// Closes the recorder window unless a recording owns it. A failed or canceled
+// start must not leave an empty window behind, but a duplicate start request
+// must never close the window of a live recording.
+const closeRecorderHostWhenIdle = async () => {
+	if (!(await hasRecorderHost())) return;
+	const response = await sendOffscreen(
+		{ target: "offscreen", type: "get-recording-status" },
+		{ createIfMissing: false },
+	).catch(() => null);
+	if (response?.ok && response.status && isRecorderBusy(response.status)) {
+		return;
+	}
+	await closeRecorderHost();
+};
+
+const sendToRecorderHost = async (
 	message: OffscreenRequest,
-	options: { createIfMissing?: boolean } = {},
+	options: { createIfMissing?: boolean },
 ) => {
 	if (options.createIfMissing === false) {
-		const hasDocument = await hasOffscreenDocument();
+		if (!(await hasRecorderHost())) {
+			return { ok: true, status: recordingStatus } satisfies OffscreenResponse;
+		}
+	} else {
+		await ensureRecorderHost();
+	}
+
+	const request = {
+		...message,
+		recorder: "host",
+	} as unknown as OffscreenRequest;
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= OFFSCREEN_MESSAGE_ATTEMPTS; attempt += 1) {
+		try {
+			return await sendOffscreenRuntimeMessage(request);
+		} catch (error) {
+			lastError = error;
+			if (
+				attempt === OFFSCREEN_MESSAGE_ATTEMPTS ||
+				!isTransientOffscreenMessageError(error)
+			) {
+				break;
+			}
+			await wait(OFFSCREEN_MESSAGE_RETRY_DELAY_MS);
+		}
+	}
+
+	throw lastError instanceof Error ? lastError : new Error(String(lastError));
+};
+
+const sendOffscreen = async (
+	message: OffscreenRequest,
+	options: { createIfMissing?: boolean; host?: boolean } = {},
+) => {
+	let toRecorderHost = options.host;
+	let offscreenPresent: boolean | undefined;
+	if (toRecorderHost === undefined && isRecorderHostRequestType(message.type)) {
+		const presence = await getRecorderPresence();
+		toRecorderHost = presence.host;
+		offscreenPresent = presence.offscreen;
+	}
+	if (toRecorderHost) {
+		return sendToRecorderHost(message, options);
+	}
+
+	if (options.createIfMissing === false) {
+		const hasDocument = offscreenPresent ?? (await hasOffscreenDocument());
 		if (!hasDocument) {
 			return { ok: true, status: recordingStatus } satisfies OffscreenResponse;
 		}
@@ -1222,6 +1427,21 @@ const performRecordingStart = async (mode: RecordingMode) => {
 			: undefined;
 	await showOverlayInTab(tab ?? null, recordingSettings, true);
 
+	const hostRecording = usesRecorderHost(mode);
+	if (!hostRecording && (await hasRecorderHost())) {
+		// A leftover recorder window from an earlier screen recording would
+		// receive this session's control messages; retire it first, unless it
+		// still owns a live recording.
+		const hostStatus = await sendOffscreen(
+			{ target: "offscreen", type: "get-recording-status" },
+			{ createIfMissing: false },
+		).catch(() => null);
+		if (hostStatus?.ok && hostStatus.status && isRecorderBusy(hostStatus.status)) {
+			throw new Error("Recording is already active");
+		}
+		await closeRecorderHost();
+	}
+
 	const creatingStatus = { phase: "creating" } satisfies RecordingStatus;
 	setRecordingStatusAndBroadcast(creatingStatus);
 	// The manifest injects the bootstrap content script into every page at
@@ -1229,17 +1449,33 @@ const performRecordingStart = async (mode: RecordingMode) => {
 	// no blanket re-injection is needed here; sendOverlay still injects
 	// per-tab on demand and the bootstrap lazy-loads the overlay UI.
 	try {
-		return await sendOffscreen({
-			target: "offscreen",
-			type: "start-recording",
-			mode,
-			settings: recordingSettings,
-			auth,
-			bootstrap,
-			tabId,
-			tabStreamId,
-		});
+		const response = await sendOffscreen(
+			{
+				target: "offscreen",
+				type: "start-recording",
+				mode,
+				settings: recordingSettings,
+				auth,
+				bootstrap,
+				tabId,
+				tabStreamId,
+			},
+			{ host: hostRecording },
+		);
+		if (hostRecording) {
+			if (response.ok && response.status) {
+				if (isCapturingRecordingStatus(response.status)) {
+					void minimizeRecorderHost();
+				}
+			} else {
+				await closeRecorderHostWhenIdle();
+			}
+		}
+		return response;
 	} catch (error) {
+		if (hostRecording) {
+			await closeRecorderHostWhenIdle().catch(() => undefined);
+		}
 		// The recorder panel closes as soon as the status leaves "idle", so a
 		// silent reset would leave the user with no feedback at all. Broadcast
 		// the failure so the panel reopens and shows it.
@@ -1269,7 +1505,8 @@ const forwardToOffscreen = (type: OffscreenRequest["type"]) =>
 
 const syncRecordingStatus = async () => {
 	const initialStatus = recordingStatus;
-	const hasDocument = await hasOffscreenDocument();
+	const presence = await getRecorderPresence();
+	const hasDocument = presence.offscreen || presence.host;
 	if (recordingStatus !== initialStatus) return recordingStatus;
 	if (!hasDocument) {
 		if (
@@ -1293,7 +1530,7 @@ const syncRecordingStatus = async () => {
 	}
 	const response = await sendOffscreen(
 		{ target: "offscreen", type: "get-recording-status" },
-		{ createIfMissing: false },
+		{ createIfMissing: false, host: presence.host },
 	);
 	if (recordingStatus !== initialStatus) return recordingStatus;
 	if (response.ok && response.status) {
@@ -1792,6 +2029,7 @@ const handleRequest = async (
 	}
 
 	if (message.type === "recording-capture-source") {
+		void minimizeRecorderHost();
 		await handleCaptureSource(message.source);
 		return { ok: true };
 	}
@@ -1858,6 +2096,14 @@ chrome.action.onClicked.addListener((tab) => {
 			return openRecorderPanel(tab);
 		})
 		.catch(() => undefined);
+});
+
+chrome.windows.onRemoved.addListener(() => {
+	// Closing the recorder window ends a screen recording that lives in it;
+	// resync so the floating bar and badge do not keep showing a dead session.
+	if (isActiveRecordingStatus(recordingStatus)) {
+		void syncRecordingStatus().catch(() => undefined);
+	}
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
